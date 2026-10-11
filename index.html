@@ -1,4 +1,4 @@
-﻿<!doctype html>
+<!doctype html>
 <html lang="es">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -82,18 +82,91 @@ function view(v,btn){
  ({inicio:inicio,cultivo:cultivo,materia:materia,bodega:bodega,produccion:produccion,laboratorio:laboratorio,inventario:inventario,productos:productos,ventas:ventas,traza:traza,reportes:reportes}[v])();
 }
 async function inicio(){if(!AUTH_STATE.session||!AUTH_STATE.client){renderLoginScreen('Debes iniciar sesión para acceder al panel operativo.');return;}await loadDashboardData();}
-function cultivo(){let rows=DB.cultivo.map(x=>`<tr><td><b>${esc(x.id)}</b></td><td>${esc(x.proveedor)}</td><td>${esc(x.variedad)}</td><td>${esc(x.siembra)}</td><td class="ok">${esc(x.estado)}</td><td>${esc(x.ref_ext)}</td><td><button class="btn" onclick="detalle('cultivo','${esc(x.id)}')">Abrir</button></td></tr>`).join('');
-document.getElementById('content').innerHTML=`<div class="toolbar"><button class="btn primary" onclick="nuevoLote()">＋ Crear nuevo lote</button><button class="btn" onclick="nuevaCosecha()">＋ Registrar cosecha</button></div><div class="card"><h2>Lotes agrícolas</h2><table><tr><th>Lote</th><th>Proveedor</th><th>Variedad</th><th>Siembra</th><th>Estado</th><th>REF-EXT</th><th></th></tr>${rows}</table></div>`}
-function nuevoLote(){modal('Crear nuevo lote agrícola',`<div class="form">
-<div><label>Código / ID de lote</label><input id="f_id" placeholder="P20"></div><div><label>Proveedor / propietario</label><input id="f_prov" placeholder="Ecuacannabis"></div>
-<div><label>Variedad</label><input id="f_var" placeholder="MERLOT"></div><div><label>Fecha siembra</label><input id="f_fecha" type="date"></div>
-<div><label>Plantas sembradas</label><input id="f_plant" type="number"></div><div><label>Superficie</label><input id="f_sup"></div>
-<div><label>Ubicación</label><input id="f_ubi"></div><div><label>REF-EXT principal</label><input id="f_ref" placeholder="Identificador externo"></div>
-<div class="span2"><label>Observaciones</label><textarea id="f_obs"></textarea></div></div>
-<div class="toolbar"><button class="btn primary" onclick="guardarLote()">Guardar lote</button></div>`)}
-function guardarLote(){let x={id:document.getElementById('f_id').value.trim(),proveedor:document.getElementById('f_prov').value.trim(),variedad:document.getElementById('f_var').value.trim(),siembra:document.getElementById('f_fecha').value,estado:'ABIERTO',ref_ext:document.getElementById('f_ref').value.trim(),plantas_sembradas:document.getElementById('f_plant').value,superficie:document.getElementById('f_sup').value,ubicacion:document.getElementById('f_ubi').value,nota:document.getElementById('f_obs').value};if(!x.id||!x.proveedor){alert('Lote y proveedor son obligatorios');return}DB.cultivo.push(x);save();closeModal();toast('Lote '+x.id+' creado');cultivo()}
-function nuevaCosecha(){let opts=DB.cultivo.map(x=>`<option>${esc(x.id)}</option>`).join('');modal('Registrar cosecha',`<div class="form"><div><label>Lote</label><select id="c_lote">${opts}</select></div><div><label>Cuadrante</label><input id="c_quad" placeholder="L2"></div><div><label>Fecha</label><input id="c_fecha" type="date"></div><div><label>Variedad</label><input id="c_var" placeholder="MERLOT"></div><div><label>kg cosechados</label><input id="c_kg" type="number" step="0.001"></div><div><label>kg recibidos</label><input id="c_rec" type="number" step="0.001"></div><div><label>REF-EXT</label><input id="c_ref"></div><div><label>Estado</label><select id="c_est"><option>COSECHADA</option><option>RECIBIDA</option><option>PARCIAL</option></select></div></div><div class="toolbar"><button class="btn primary" onclick="guardarCosecha()">Guardar cosecha</button></div>`)}
-function guardarCosecha(){let l=document.getElementById('c_lote').value;let x={id:id('COS'),lote:l,cuadrante:document.getElementById('c_quad').value,proveedor:DB.cultivo.find(z=>z.id===l)?.proveedor||'',variedad:document.getElementById('c_var').value,fecha:document.getElementById('c_fecha').value,kg_cosechados:+document.getElementById('c_kg').value,kg_recibidos:+document.getElementById('c_rec').value,estado:document.getElementById('c_est').value,ref_ext:document.getElementById('c_ref').value};DB.cosechas.push(x);save();closeModal();toast('Cosecha guardada');cultivo()}
+const CULTIVO_STATE={plantings:[],suppliers:[],requestId:null,plantingId:null,fertRows:0};
+function cvNewRequest(){CULTIVO_STATE.requestId=(window.crypto&&crypto.randomUUID)?crypto.randomUUID():null;return CULTIVO_STATE.requestId;}
+function cvErr(e){const m=String(e?.message||e||'Error desconocido');
+if(/ORGANIZATION_NOT_ALLOWED/.test(m))return 'Cultivo está restringido a la organización ECUACANNABIS. Tu usuario no pertenece a ella.';
+if(/PERMISSION_DENIED/.test(m))return 'Tu usuario no tiene permiso para esta operación ('+m.replace(/^.*PERMISSION_DENIED:\s*/,'')+').';
+if(/BALANCE_EXCEEDED/.test(m))return 'El saldo de plantas no alcanza: '+m.replace(/^.*BALANCE_EXCEEDED:\s*/,'');
+if(/function .* does not exist|Could not find the function/i.test(m))return 'Las migraciones MPCF-038..041 no están aplicadas en Supabase (RPC no disponible).';
+return m.replace(/^.*(VALIDATION|DUPLICATE|NOT_FOUND|PLANTING_CLOSED|BALANCE_PENDING|PREALERT_[A-Z]+|HARVEST_[A-Z_]+|FERT_[A-Z_]+):\s*/,'$1: ');}
+async function cvRpc(fn,args){if(!AUTH_STATE.client)throw new Error('Sin sesión');const {data,error}=await AUTH_STATE.client.rpc(fn,args||{});if(error)throw error;return data;}
+function cvNum(v,d){return v==null||v===''?'—':Number(v).toLocaleString('es-EC',{maximumFractionDigits:d??2});}
+function cvVal(id){const el=document.getElementById(id);return el?el.value.trim():'';}
+function cvOpt(id,v){const x=cvVal(id);return x===''?null:x;}
+async function cultivo(){
+ if(!AUTH_STATE.session||!AUTH_STATE.client){renderLoginScreen('Debes iniciar sesión para acceder al panel operativo.');return;}
+ const c=document.getElementById('content');c.innerHTML='<div class="card"><h2>Cultivo</h2><p class="muted">Consultando siembras reales desde Supabase...</p></div>';
+ try{CULTIVO_STATE.plantings=await cvRpc('cultivo_get_plantings')||[];}catch(e){c.innerHTML=`<div class="card"><h2>Cultivo</h2><p class="muted">No se pudieron cargar las siembras reales.</p><div class="auth-warning">${esc(cvErr(e))}</div></div>`;return;}
+ const rows=CULTIVO_STATE.plantings.map(x=>`<tr><td><b>${esc(x.planting_code)}</b></td><td>${esc(x.lot_label)}</td><td>${esc(x.variety)}</td><td>${esc(x.seed_supplier_name_declared)}</td><td>${esc(x.planting_date)}</td><td>${cvNum(x.germination_pct)}%</td><td>${cvNum(x.initial_mortality_pct)}%</td><td>${cvNum(x.plants_pending,0)}</td><td class="${x.status==='ACTIVO'?'ok':''}">${esc(x.status)}</td><td><button class="btn" onclick="cvAbrir('${esc(x.id)}')">Abrir</button></td></tr>`).join('');
+ c.innerHTML=`<div class="toolbar"><button class="btn primary" onclick="nuevoLote()">＋ Nueva siembra</button></div><div class="card"><h2>Siembras (ciclos de cultivo)</h2><p class="muted">Datos reales de Supabase. Porcentajes y saldo se calculan en el servidor.</p><table><tr><th>Código</th><th>Lote</th><th>Variedad</th><th>Proveedor semilla</th><th>Siembra</th><th>Germinación</th><th>Mortalidad estab.</th><th>Plantas pendientes</th><th>Estado</th><th></th></tr>${rows||'<tr><td colspan="10">No hay siembras registradas.</td></tr>'}</table></div>`;
+}
+async function nuevoLote(){
+ cvNewRequest();
+ let sup=[];try{sup=await loadExternalOrganizations();}catch(e){}
+ CULTIVO_STATE.suppliers=sup;
+ const opts=sup.map(o=>`<option value="${esc(o.id)}">${esc(o.name)}</option>`).join('');
+ modal('Nueva siembra (ciclo de cultivo)',`<div class="form">
+<div><label>Código (opcional; se genera SIE-#####)</label><input id="s_code" placeholder="P20"></div><div><label>Lote *</label><input id="s_lot" placeholder="L2"></div>
+<div><label>N.º de válvula *</label><input id="s_valve"></div><div><label>Camas por válvula *</label><input id="s_beds" type="number" min="0"></div>
+<div><label>Proveedor de semilla *</label><select id="s_sup"><option value="">Seleccione...</option>${opts}</select></div><div><label>Variedad *</label><input id="s_var" placeholder="MERLOT"></div>
+<div><label>Semillas enviadas *</label><input id="s_sent" type="number" min="0" oninput="cvPreviewSiembra()"></div><div><label>Semillas germinadas *</label><input id="s_germ" type="number" min="0" oninput="cvPreviewSiembra()"></div>
+<div><label>Plantas sembradas *</label><input id="s_planted" type="number" min="0" oninput="cvPreviewSiembra()"></div><div><label>Plantas muertas en establecimiento *</label><input id="s_dead" type="number" min="0" oninput="cvPreviewSiembra()"></div>
+<div class="span2"><div class="muted" id="s_preview">% germinación: — · % mortalidad: — · Plantas disponibles: — (calculado, no editable)</div></div>
+<div><label>Fecha de siembra *</label><input id="s_date" type="date"></div><div><label>Ciclo *</label><input id="s_cycle" placeholder="1"></div>
+<div><label>Origen de semilla</label><input id="s_origin"></div><div><label>Mulch</label><input id="s_mulch"></div>
+<div><label>Distancia entre plantas (cm)</label><input id="s_space" type="number" min="0" step="0.01"></div><div><label>Plantas por cama</label><input id="s_ppb" type="number" min="0"></div>
+<div><label>Luces por válvula</label><input id="s_lights" type="number" min="0"></div><div><label>REF-EXT (se conserva tal cual)</label><input id="s_ref"></div>
+<div><label>Inicio iluminación</label><input id="s_l1" type="date"></div><div><label>Fin iluminación</label><input id="s_l2" type="date"></div>
+<div class="span2"><label>Observaciones</label><textarea id="s_obs"></textarea></div></div>
+<div class="toolbar"><button class="btn primary" onclick="guardarLote()">Guardar siembra</button></div>`)}
+function cvPreviewSiembra(){const n=id=>Number(cvVal(id)||0),sent=n('s_sent'),g=n('s_germ'),p=n('s_planted'),d=n('s_dead');const el=document.getElementById('s_preview');if(el)el.textContent='% germinación: '+(sent>0?(g*100/sent).toFixed(2)+'%':'—')+' · % mortalidad: '+(p>0?(d*100/p).toFixed(2)+'%':'—')+' · Plantas disponibles: '+(p-d)+' (calculado, no editable)';}
+async function guardarLote(){
+ const payload={request_id:CULTIVO_STATE.requestId,planting_code:cvOpt('s_code'),lot_label:cvVal('s_lot'),valve_number:cvVal('s_valve'),beds_per_valve:cvVal('s_beds'),seed_supplier_organization_id:cvVal('s_sup'),variety:cvVal('s_var'),seeds_sent:cvVal('s_sent'),seeds_germinated:cvVal('s_germ'),planted_count:cvVal('s_planted'),initial_dead_count:cvVal('s_dead'),planting_date:cvVal('s_date'),cycle:cvVal('s_cycle'),seed_origin:cvOpt('s_origin'),mulch:cvOpt('s_mulch'),plant_spacing_cm:cvOpt('s_space'),plants_per_bed:cvOpt('s_ppb'),lights_per_valve:cvOpt('s_lights'),external_reference:document.getElementById('s_ref').value,light_start_date:cvOpt('s_l1'),light_end_date:cvOpt('s_l2'),observations:cvOpt('s_obs')};
+ if(!payload.request_id){alert('Este navegador no soporta identificadores de solicitud seguros (crypto.randomUUID).');return}
+ try{const r=await cvRpc('cultivo_create_planting',{p_payload:payload});closeModal();toast((r.idempotent_replay?'Siembra ya registrada: ':'Siembra creada: ')+r.planting_code);cultivo();}catch(e){alert(cvErr(e));}
+}
+async function cvAbrir(pid){
+ const p=CULTIVO_STATE.plantings.find(x=>x.id===pid);if(!p)return;CULTIVO_STATE.plantingId=pid;
+ let ferts=[],harv=[],pres=[];
+ try{[ferts,harv,pres]=await Promise.all([cvRpc('cultivo_get_fertilizations',{p_planting_id:pid}),cvRpc('cultivo_get_harvests',{p_planting_id:pid}),cvRpc('cultivo_get_prealerts')]);}catch(e){alert(cvErr(e));return}
+ const preByHarvest={};(pres||[]).forEach(a=>{preByHarvest[a.harvest_id]=a;});
+ const fr=(ferts||[]).map(a=>`<tr><td>${esc(a.application_date)}</td><td>${esc(a.phase)}</td><td>${(a.items||[]).map(i=>esc(i.product_label)+' '+cvNum(i.dose,3)+' '+esc(i.dose_unit)).join('<br>')}</td><td>${esc(a.status)}</td><td>${a.status==='ACTIVA'?`<button class="btn" onclick="cvAnular('cultivo_void_fertilization','${esc(a.id)}')">Anular</button>`:esc(a.void_reason||'')}</td></tr>`).join('');
+ const hr=(harv||[]).map(h=>{const a=preByHarvest[h.id];const pa=a&&a.status!=='CANCELADA'?`${esc(a.prealert_code)} · ${esc(a.status)}`:(h.status==='REGISTRADA'&&h.planned_big_bag_count?`<button class="btn" onclick="cvEnviarPrealerta('${esc(h.id)}',${Number(h.planned_big_bag_count)})">Enviar prealerta</button>`:'—');return `<tr><td>${esc(h.harvest_date)}</td><td>${esc(h.biomass_type)}</td><td>${cvNum(h.plants_harvested,0)}</td><td>${cvNum(h.post_establishment_loss,0)}</td><td>${cvNum(h.planned_big_bag_count,0)}</td><td>${cvNum(h.declared_weight_kg,3)}</td><td>${esc(h.traceability_reference||'—')}</td><td>${esc(h.status)}</td><td>${pa}</td><td>${h.status==='REGISTRADA'&&!(a&&a.status!=='CANCELADA')?`<button class="btn" onclick="cvAnular('cultivo_void_harvest','${esc(h.id)}')">Anular</button>`:''}${a&&a.status==='ENVIADA'?`<button class="btn" onclick="cvAnular('cultivo_cancel_prealert','${esc(a.id)}')">Cancelar prealerta</button>`:''}</td></tr>`;}).join('');
+ modal('Siembra · '+esc(p.planting_code),`<div class="detail">Lote ${esc(p.lot_label)} · ${esc(p.variety)} · ${esc(p.seed_supplier_name_declared)} · siembra ${esc(p.planting_date)}${p.external_reference?' · REF-EXT '+esc(p.external_reference):''}<br>Germinación ${cvNum(p.germination_pct)}% · Mortalidad establecimiento ${cvNum(p.initial_mortality_pct)}% · Disponibles ${cvNum(p.plants_available,0)} · Cosechadas ${cvNum(p.total_harvested,0)} · Merma posterior ${cvNum(p.total_post_establishment_loss,0)} · <b>Pendientes ${cvNum(p.plants_pending,0)}</b></div>
+<div class="toolbar">${p.status==='ACTIVO'?`<button class="btn primary" onclick="cvFertForm('${esc(p.id)}')">＋ Fertilización</button><button class="btn primary" onclick="nuevaCosecha('${esc(p.id)}')">＋ Cosecha</button><button class="btn" onclick="cvAnular('cultivo_close_planting','${esc(p.id)}')">Cerrar ciclo</button>`:'<span class="muted">Ciclo cerrado</span>'}</div>
+<h3>Fertilizaciones</h3><table><tr><th>Fecha</th><th>Fase</th><th>Productos</th><th>Estado</th><th></th></tr>${fr||'<tr><td colspan="5">Sin aplicaciones.</td></tr>'}</table>
+<h3>Cosechas</h3><table><tr><th>Fecha</th><th>Biomasa</th><th>Cosechadas</th><th>Merma</th><th>Big Bags</th><th>Peso declarado kg</th><th>Ref. trazab.</th><th>Estado</th><th>Prealerta</th><th></th></tr>${hr||'<tr><td colspan="10">Sin cosechas.</td></tr>'}</table>`);
+}
+async function cvAnular(fn,id){
+ const reason=prompt('Motivo (obligatorio, queda auditado):');if(!reason||!reason.trim())return;
+ const argName={cultivo_void_fertilization:'p_application_id',cultivo_void_harvest:'p_harvest_id',cultivo_cancel_prealert:'p_prealert_id',cultivo_close_planting:'p_planting_id'}[fn];
+ try{await cvRpc(fn,{[argName]:id,p_reason:reason.trim()});closeModal();toast('Operación registrada');cultivo();}catch(e){alert(cvErr(e));}
+}
+function cvFertRow(){const n=++CULTIVO_STATE.fertRows;return `<div class="form fert-row" data-n="${n}"><div><label>Producto *</label><input class="fp"></div><div><label>Dosis *</label><input class="fd" type="number" min="0" step="any"></div><div><label>Unidad *</label><input class="fu" placeholder="kg, g/L"></div><div><label>N.º aplicaciones</label><input class="fc" type="number" min="1"></div><div><label>Proveedor del insumo</label><input class="fs"></div><div><label>Costo unitario</label><input class="fk" type="number" min="0" step="any"></div><div><label>Costo total declarado</label><input class="ft" type="number" min="0" step="any"></div></div>`;}
+function cvFertForm(pid){cvNewRequest();CULTIVO_STATE.plantingId=pid;CULTIVO_STATE.fertRows=0;
+ modal('Registrar fertilización',`<div class="form"><div><label>Fecha de aplicación *</label><input id="fe_date" type="date"></div><div><label>Fase *</label><input id="fe_phase" placeholder="VEGETATIVA"></div><div class="span2"><label>Observaciones</label><textarea id="fe_obs"></textarea></div></div><div id="fe_items">${cvFertRow()}</div><div class="toolbar"><button class="btn" onclick="document.getElementById('fe_items').insertAdjacentHTML('beforeend',cvFertRow())">＋ Producto</button><button class="btn primary" onclick="cvGuardarFert()">Guardar aplicación</button></div>`);}
+async function cvGuardarFert(){
+ const q=(r,s)=>{const v=r.querySelector(s).value.trim();return v===''?null:v;};
+ const items=[...document.querySelectorAll('#fe_items .fert-row')].map(r=>({product_label:q(r,'.fp'),dose:q(r,'.fd'),dose_unit:q(r,'.fu'),application_count:q(r,'.fc'),input_supplier_name:q(r,'.fs'),unit_cost:q(r,'.fk'),total_cost_declared:q(r,'.ft')}));
+ const payload={request_id:CULTIVO_STATE.requestId,planting_id:CULTIVO_STATE.plantingId,application_date:cvVal('fe_date'),phase:cvVal('fe_phase'),observations:cvOpt('fe_obs'),items};
+ try{const r=await cvRpc('cultivo_register_fertilization',{p_payload:payload});closeModal();toast(r.idempotent_replay?'Aplicación ya registrada':'Fertilización registrada');cultivo();}catch(e){alert(cvErr(e));}
+}
+function nuevaCosecha(pid){
+ if(!pid){alert('Abra una siembra desde la lista y use "＋ Cosecha".');return}
+ cvNewRequest();CULTIVO_STATE.plantingId=pid;
+ modal('Registrar cosecha',`<div class="form"><div><label>Fecha de cosecha *</label><input id="h_date" type="date"></div><div><label>Tipo de biomasa *</label><select id="h_type"><option value="FRESCA">FRESCA</option><option value="SECA">SECA</option></select></div><div><label>Plantas cosechadas *</label><input id="h_plants" type="number" min="0"></div><div><label>Merma posterior al establecimiento</label><input id="h_loss" type="number" min="0" value="0"></div><div><label>Cantidad de Big Bags</label><input id="h_bags" type="number" min="1"></div><div><label>Peso declarado total (kg)</label><input id="h_weight" type="number" min="0" step="0.001"></div><div><label>Fecha prevista de entrega</label><input id="h_exp" type="date"></div><div><label>Referencia de trazabilidad (se conserva tal cual)</label><input id="h_ref"></div><div class="span2"><label>Observaciones</label><textarea id="h_obs"></textarea></div></div><p class="muted">Lote, proveedor, variedad y fecha de siembra se heredan de la siembra. Registrar una cosecha NO crea recepción ni inventario.</p><div class="toolbar"><button class="btn primary" onclick="guardarCosecha()">Guardar cosecha</button></div>`);
+}
+async function guardarCosecha(){
+ const payload={request_id:CULTIVO_STATE.requestId,planting_id:CULTIVO_STATE.plantingId,harvest_date:cvVal('h_date'),biomass_type:cvVal('h_type'),plants_harvested:cvVal('h_plants'),post_establishment_loss:cvVal('h_loss')||'0',planned_big_bag_count:cvOpt('h_bags'),declared_weight_kg:cvOpt('h_weight'),expected_delivery_date:cvOpt('h_exp'),traceability_reference:document.getElementById('h_ref').value,observations:cvOpt('h_obs')};
+ try{const r=await cvRpc('cultivo_register_harvest',{p_payload:payload});closeModal();toast(r.idempotent_replay?'Cosecha ya registrada':'Cosecha guardada');cultivo();}catch(e){alert(cvErr(e));}
+}
+async function cvEnviarPrealerta(hid,bags){
+ const w=prompt('Pesos declarados por Big Bag, separados por coma ('+bags+' valores), o vacío para no informarlos:','');if(w===null)return;
+ const payload={request_id:(window.crypto&&crypto.randomUUID)?crypto.randomUUID():null,harvest_id:hid};
+ if(w.trim())payload.unit_weights=w.split(',').map(s=>s.trim());
+ try{const r=await cvRpc('cultivo_send_prealert',{p_payload:payload});closeModal();toast('Prealerta '+r.prealert_code+' (sin inventario hasta la recepción)');cultivo();}catch(e){alert(cvErr(e));}
+}
 const RECEPTION_STATE={providers:[],bigBags:[]};
 
 async function loadExternalOrganizations(){
@@ -256,7 +329,35 @@ async function materia(){
 		return;
 	}
 	const rows = (data || []).map((x)=>`<tr><td>${esc(x.reception_code || x.id || '—')}</td><td>${esc(x.reception_datetime ? new Date(x.reception_datetime).toLocaleString() : '—')}</td><td>${esc(x.supplier_name_declared || '—')}</td><td>${esc(x.status || '—')}</td><td>${Number(x.verified_weight_kg || 0).toFixed(3)}</td><td>${esc(x.external_reference || '—')}</td></tr>`).join('');
-	document.getElementById('content').innerHTML=`<div class="toolbar"><button class="btn primary" onclick="nuevaRecepcion()">＋ Nueva recepción</button></div><div class="card"><h2>Recepciones</h2><table><tr><th>Código</th><th>Fecha/Hora</th><th>Proveedor</th><th>Estado</th><th>Peso verificado</th><th>REF-EXT</th></tr>${rows || '<tr><td colspan="6">No hay recepciones registradas.</td></tr>'}</table></div>`;
+	let preCard='';
+	try{
+		const pres=await AUTH_STATE.client.rpc('cultivo_get_prealerts', { p_status: null });
+		if(pres.error)throw pres.error;
+		MATERIA_PREALERTS=pres.data||[];
+		const pr=MATERIA_PREALERTS.filter(a=>a.status!=='CANCELADA').map(a=>{const done=(a.units||[]).filter(u=>u.linked).length;return `<tr><td><b>${esc(a.prealert_code)}</b></td><td>${esc(a.planting_code)} · ${esc(a.lot_label)}</td><td>${esc(a.biomass_type)}</td><td>${esc(a.expected_date||'—')}</td><td>${esc(a.big_bag_count)}</td><td>${a.declared_weight_kg==null?'—':Number(a.declared_weight_kg).toFixed(3)}</td><td>${esc(a.status)} (${done}/${esc(a.big_bag_count)})</td><td>${a.status!=='RECIBIDA'?`<button class="btn" onclick="cvVincularRecepcion('${esc(a.id)}')">Vincular recepción</button>`:''}</td></tr>`;}).join('');
+		preCard=`<div class="card"><h2>Prealertas de Cultivo</h2><p class="muted">Una prealerta es solo un aviso: no es una recepción ni genera inventario. El inventario nace al registrar la recepción real; luego se vincula aquí. El peso declarado nunca se sobrescribe con el verificado.</p><table><tr><th>Prealerta</th><th>Siembra / lote</th><th>Biomasa</th><th>Fecha prevista</th><th>Big Bags</th><th>Peso declarado kg</th><th>Estado</th><th></th></tr>${pr||'<tr><td colspan="8">Sin prealertas vigentes.</td></tr>'}</table></div>`;
+	}catch(e){MATERIA_PREALERTS=[];preCard=`<div class="card"><h2>Prealertas de Cultivo</h2><p class="muted">No disponibles: ${esc(typeof cvErr==='function'?cvErr(e):(e?.message||'error'))}</p></div>`;}
+	document.getElementById('content').innerHTML=`<div class="toolbar"><button class="btn primary" onclick="nuevaRecepcion()">＋ Nueva recepción</button></div>${preCard}<div class="card"><h2>Recepciones</h2><table><tr><th>Código</th><th>Fecha/Hora</th><th>Proveedor</th><th>Estado</th><th>Peso verificado</th><th>REF-EXT</th></tr>${rows || '<tr><td colspan="6">No hay recepciones registradas.</td></tr>'}</table></div>`;
+	MATERIA_RECEPTIONS=data||[];
+}
+let MATERIA_PREALERTS=[],MATERIA_RECEPTIONS=[];
+async function cvVincularRecepcion(prealertId){
+	const a=MATERIA_PREALERTS.find(x=>x.id===prealertId);if(!a)return;
+	const opts=MATERIA_RECEPTIONS.map(r=>`<option value="${esc(r.id)}">${esc(r.reception_code||r.id)}</option>`).join('');
+	modal('Vincular recepción real a '+esc(a.prealert_code),`<p class="muted">Seleccione una recepción ya registrada y asigne sus Big Bags a las unidades de la prealerta. No se modifica la recepción ni el inventario.</p><div class="form"><div><label>Recepción</label><select id="vl_rec" onchange="cvCargarBags('${esc(a.id)}')"><option value="">Seleccione...</option>${opts}</select></div></div><div id="vl_units"></div><div class="toolbar"><button class="btn primary" onclick="cvGuardarVinculo('${esc(a.id)}')">Guardar vínculo</button></div>`);
+}
+async function cvCargarBags(prealertId){
+	const a=MATERIA_PREALERTS.find(x=>x.id===prealertId);const rec=document.getElementById('vl_rec').value;const box=document.getElementById('vl_units');if(!a||!rec){box.innerHTML='';return}
+	const {data,error}=await AUTH_STATE.client.from('big_bags').select('id,big_bag_code,declared_weight_kg,verified_weight_kg').eq('reception_id',rec).order('big_bag_code');
+	if(error){box.innerHTML=`<div class="auth-warning">${esc(error.message)}</div>`;return}
+	const bagOpts='<option value="">— no vincular —</option>'+(data||[]).map(b=>`<option value="${esc(b.id)}">${esc(b.big_bag_code)} · verificado ${b.verified_weight_kg==null?'—':Number(b.verified_weight_kg).toFixed(3)} kg</option>`).join('');
+	box.innerHTML='<table><tr><th>Unidad</th><th>Peso declarado kg</th><th>Big Bag recibido</th></tr>'+(a.units||[]).filter(u=>!u.linked).map(u=>`<tr><td>#${esc(u.unit_no)}</td><td>${u.declared_weight_kg==null?'—':Number(u.declared_weight_kg).toFixed(3)}</td><td><select class="vl_bag" data-unit="${esc(u.unit_id)}">${bagOpts}</select></td></tr>`).join('')+'</table>';
+}
+async function cvGuardarVinculo(prealertId){
+	const rec=document.getElementById('vl_rec').value;
+	const links=[...document.querySelectorAll('#vl_units .vl_bag')].filter(s=>s.value).map(s=>({unit_id:s.dataset.unit,big_bag_id:s.value}));
+	if(!rec||!links.length){alert('Seleccione la recepción y al menos un Big Bag.');return}
+	try{const {error}=await AUTH_STATE.client.rpc('cultivo_link_prealert_reception',{p_payload:{prealert_id:prealertId,reception_id:rec,links}});if(error)throw error;closeModal();toast('Prealerta vinculada a la recepción');materia();}catch(e){alert(typeof cvErr==='function'?cvErr(e):e.message);}
 }
 
 async function nuevaRecepcion(){

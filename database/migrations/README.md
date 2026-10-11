@@ -25,6 +25,10 @@ Los archivos SQL presentes en esta carpeta son:
 - MPCF-034_COD_IDENTIFIER_FULL_NUMBER_FIX_V1.sql
 - MPCF-035_PRODUCT_ISOL_V1.sql
 - MPCF-036_SALES_V1.sql
+- MPCF-038_CULTIVO_SIEMBRA_V1.sql
+- MPCF-039_CULTIVO_FERTILIZACION_V1.sql
+- MPCF-040_CULTIVO_COSECHA_V1.sql
+- MPCF-041_CULTIVO_PREALERTA_V1.sql
 
 ## Distinción de estados
 
@@ -66,6 +70,10 @@ No se debe afirmar que una migración fue ejecutada solo porque existe un archiv
 - MPCF-034 — SQL preparado; ejecución y validación funcional pendientes de confirmar
 - MPCF-035 — SQL Producto / ISOL V1 preparado; ejecución y validación funcional pendientes de confirmar
 - MPCF-036 — SQL MOD-011 Ventas V1 preparado; ejecución y validación funcional pendientes de confirmar
+- MPCF-038 — SQL Cultivo / Siembra V1 PREPARADO y probado localmente en PGlite con stubs; NO ejecutado en Supabase
+- MPCF-039 — SQL Cultivo / Fertilización V1 PREPARADO y probado localmente en PGlite con stubs; NO ejecutado en Supabase
+- MPCF-040 — SQL Cultivo / Cosecha V1 PREPARADO y probado localmente en PGlite con stubs; NO ejecutado en Supabase
+- MPCF-041 — SQL Cultivo / Prealerta de Materia Prima V1 PREPARADO y probado localmente en PGlite con stubs; NO ejecutado en Supabase
 
 ## Reglas de trabajo
 - no inventar SQL faltante
@@ -114,3 +122,14 @@ Agrega `product_isol_operations` y `product_isol_consolidation_inputs`, sin reem
 Estado local: PREPARADO; ejecución y validación funcional en PostgreSQL NO CONFIRMADAS. Requiere MPCF-035 para vincular las operaciones y movimientos reales de despacho.
 
 No se encontró un catálogo reutilizable de clientes ni pedidos de venta; crea únicamente `sales_customers` y `sales_orders`. Incluye RPC para registrar/consultar clientes y pedidos, aplicar transiciones de estado, consultar salidas completas disponibles y vincular una operación de despacho existente a un pedido. Reutiliza los permisos autorizados `ventas.read` y `ventas.write` sin asignarlos ni crear usuarios o roles. La venta no selecciona COD/ISOL ni escribe en `finished_products` o `finished_product_movements`; la vinculación conserva el ID de operación de Producto / ISOL, producto atendido e ID del movimiento de Inventario. Solo se admite g/kg y el despacho asociado debe igualar la cantidad total solicitada. Los RPC deben exponerse manualmente en la Data API luego de revisar y ejecutar la migración.
+
+## MPCF-038..041 — CULTIVO (Siembra, Fertilización, Cosecha, Prealerta MP)
+
+Estado local: PREPARADO; probadas únicamente en PGlite (PostgreSQL embebido) con stubs de `auth`, permisos y Materia Prima. Ejecución y validación en Supabase NO CONFIRMADAS. Orden obligatorio: 038 → 039 → 040 → 041. Requieren MPCF-021/024 y `private.current_user_has_permission`.
+
+- **038**: permisos `cultivo.read`/`cultivo.write`, `cultivo_audit_log` (append-only), `cultivo_plantings` (un registro maestro por ciclo; código `SIE-#####` o histórico informado). Porcentajes y plantas disponibles se calculan, no se almacenan.
+- **039**: aplicaciones de fertilización con N productos; el rótulo del producto se conserva tal cual (no existe catálogo verificado); `total_cost_declared` es dato declarado, sin fórmula.
+- **040**: eventos de cosecha múltiples; saldo `pendiente = (sembradas − muertas de establecimiento) − Σ cosechadas − Σ merma posterior` (solo eventos REGISTRADA), nunca negativo (trigger con bloqueo). Cierre del ciclo solo con saldo 0.
+- **041**: prealerta (`cultivo_prealerts`/`units`/`receipts`) que NO crea recepción ni inventario; vínculo posterior con Big Bags de una recepción real. `register_biomass_reception` no se modifica; el peso declarado nunca se sobrescribe con el verificado.
+
+Acceso solo por RPC `SECURITY DEFINER` (sin acceso directo a tablas), restringido a la organización ECUACANNABIS en `private.cultivo_allowed_organization` (fail-closed). Decisiones de negocio pendientes: modelo de organización ECUACANNABIS, asignación rol↔permiso, recepción entre organizaciones, catálogo de productos y fórmula de costo, cierre con saldo pendiente, Big Bags en exceso, y migración/definición de históricos del Excel (no se importó nada). Los RPC deben exponerse manualmente en la Data API tras revisar y ejecutar.
